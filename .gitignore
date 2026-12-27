@@ -1,0 +1,11 @@
+.env
+users.json
+*.session
+*.session-journal
+__pycache__/
+*.pyc
+*.mp4
+*.mp3
+*.wav
+*.m4a
+test_*.py

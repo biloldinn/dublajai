@@ -1,0 +1,11 @@
+aiogram>=3.13.0
+edge-tts>=7.0.0
+imageio-ffmpeg>=0.5.1
+openai-whisper
+demucs
+pydub
+pyrogram
+yt-dlp
+python-dotenv
+requests
+aiohttp
