@@ -31,6 +31,17 @@ from pydub import AudioSegment
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
+# C: disk to'lib qolmasligi uchun D: disk mavjud bo'lsa temp va modellarni D: ga yo'naltirish
+if os.path.exists("D:\\"):
+    for _d in ("D:\\kinodub-tmp", "D:\\kinodub-cache", "D:\\kinodub-cache\\torch", "D:\\kinodub-cache\\hf"):
+        os.makedirs(_d, exist_ok=True)
+    os.environ.setdefault("TEMP", "D:\\kinodub-tmp")
+    os.environ.setdefault("TMP", "D:\\kinodub-tmp")
+    os.environ.setdefault("XDG_CACHE_HOME", "D:\\kinodub-cache")
+    os.environ.setdefault("TORCH_HOME", "D:\\kinodub-cache\\torch")
+    os.environ.setdefault("HF_HOME", "D:\\kinodub-cache\\hf")
+    tempfile.tempdir = "D:\\kinodub-tmp"
+
 try:
     from pyrogram import Client as PyroClient
 except ImportError:
@@ -42,16 +53,19 @@ logging.basicConfig(
 )
 log = logging.getLogger("kinodub")
 
+def _env(key: str, default: str = "") -> str:
+    return (os.getenv(key, default) or default).strip().strip('"').strip("'")
+
 # ============ SOZLAMALAR ============
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+BOT_TOKEN = _env("BOT_TOKEN")
+ADMIN_ID = int(_env("ADMIN_ID", "0") or "0")
 
 # 2 GB gacha video yuklash/yuborish uchun (my.telegram.org dan olinadi)
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "")
+API_ID = int(_env("API_ID", "0") or "0")
+API_HASH = _env("API_HASH")
 
-GEMINI_KEY = os.getenv("GEMINI_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+GEMINI_KEY = _env("GEMINI_KEY")
+GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-4-hydrogen")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 QISM_MINUT = int(os.getenv("QISM_MINUT", "8"))
