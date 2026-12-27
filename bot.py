@@ -95,6 +95,12 @@ if os.environ.get("SSL_CERT_FILE") and os.path.exists(os.environ["SSL_CERT_FILE"
     except Exception:
         pass
 
+BOT_TOKEN = _env("BOT_TOKEN") or _env("TOKEN")
+if not BOT_TOKEN:
+    log.error("BOT_TOKEN bo'sh! Mavjud kalitlar: %s", [k for k in os.environ if "TOKEN" in k or "BOT" in k or "API" in k or "GEMINI" in k])
+else:
+    log.info("BOT_TOKEN yuklandi (uzunligi=%d, boshi=%s...)", len(BOT_TOKEN), BOT_TOKEN[:6])
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
