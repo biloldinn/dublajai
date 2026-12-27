@@ -4,6 +4,7 @@ imageio-ffmpeg>=0.5.1
 openai-whisper
 demucs
 pydub
+audioop-lts; python_version >= "3.13"
 pyrogram
 yt-dlp
 python-dotenv
