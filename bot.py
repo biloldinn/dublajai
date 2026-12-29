@@ -94,14 +94,9 @@ AudioSegment.converter = FFMPEG_EXE
 
 if os.environ.get("SSL_CERT_FILE") and os.path.exists(os.environ["SSL_CERT_FILE"]):
     try:
-        import ssl
-        import edge_tts.communicate as _et_comm
-        import edge_tts.voices as _et_voices
-        _custom_ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
-        if hasattr(_et_comm, "_SSL_CTX"):
-            _et_comm._SSL_CTX = _custom_ctx
-        if hasattr(_et_voices, "_SSL_CTX"):
-            _et_voices._SSL_CTX = _custom_ctx
+        import certifi
+        _proxy_ca = os.environ["SSL_CERT_FILE"]
+        certifi.where = lambda: _proxy_ca  # edge-tts 7.x uchun SSL_CERT_FILE ni ulash
     except Exception:
         pass
 
@@ -366,17 +361,6 @@ async def _translate_chunk(chunk: list[str]) -> list[str] | None:
         "6. FAQAT JSON massiv qaytar, boshqa hech qanday izoh yozma:\n"
         + json.dumps(chunk, ensure_ascii=False)
     )
-    if GEMINI_KEY:
-        for urinish in range(2):
-            try:
-                raw = await asyncio.to_thread(_call_gemini_sync, prompt)
-                parsed = _parse_json_list(raw, len(chunk))
-                if parsed is not None:
-                    return parsed
-            except Exception as e:
-                log.warning("Gemini xato (urinish %d/2): %s", urinish + 1, e)
-                await asyncio.sleep(1.5)
-
     if GROQ_KEYS:
         for urinish in range(2):
             try:
@@ -386,7 +370,18 @@ async def _translate_chunk(chunk: list[str]) -> list[str] | None:
                     return parsed
             except Exception as e:
                 log.warning("Groq tarjima xato (urinish %d/2): %s", urinish + 1, e)
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(1.0)
+
+    if GEMINI_KEY:
+        for urinish in range(2):
+            try:
+                raw = await asyncio.to_thread(_call_gemini_sync, prompt)
+                parsed = _parse_json_list(raw, len(chunk))
+                if parsed is not None:
+                    return parsed
+            except Exception as e:
+                log.warning("Gemini xato (urinish %d/2): %s", urinish + 1, e)
+                await asyncio.sleep(1.0)
 
     return None
 
@@ -457,7 +452,10 @@ def _download_url_ytdlp(url: str, out_path: str) -> str:
     res = _run_cmd([
         sys.executable, "-m", "yt_dlp",
         "--ffmpeg-location", FFMPEG_EXE,
-        "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/b",
+        "--no-playlist",
+        "--socket-timeout", "30",
+        "--retries", "5",
+        "-f", "bv*[height<=720]+ba/b[height<=720]/b",
         "--merge-output-format", "mp4",
         "-o", out_path,
         url,
