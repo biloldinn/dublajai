@@ -619,129 +619,129 @@ async def process_job(msg: Message, source_type: str, source_val: str, file_name
     job_dir = tempfile.mkdtemp(prefix="kinodub_")
     status_msg = await msg.answer("⏳ Video qabul qilindi, tayyorlanmoqda...")
     try:
-            cfg = get_user_settings(msg.from_user.id) if msg.from_user else {"qism_min": DEFAULT_QISM_MINUT, "voice_mode": "auto", "srt": False}
-            in_path = os.path.join(job_dir, "in.mp4")
-            wav_44k = os.path.join(job_dir, "audio_44k.wav")
-            bg_wav = os.path.join(job_dir, "bg_44k.wav")
-            demucs_out = os.path.join(job_dir, "demucs_out")
+        cfg = get_user_settings(msg.from_user.id) if msg.from_user else {"qism_min": DEFAULT_QISM_MINUT, "voice_mode": "auto", "srt": False}
+        in_path = os.path.join(job_dir, "in.mp4")
+        wav_44k = os.path.join(job_dir, "audio_44k.wav")
+        bg_wav = os.path.join(job_dir, "bg_44k.wav")
+        demucs_out = os.path.join(job_dir, "demucs_out")
 
-            await _edit_status(status_msg, "📥 Video yuklab olinmoqda...")
-            if source_type == "url":
-                await asyncio.to_thread(_download_url_ytdlp, source_val, in_path)
-            elif pyro_client is not None:
-                await pyro_client.download_media(source_val, file_name=in_path)
-            else:
-                try:
-                    await bot.download(source_val, destination=in_path)
-                except TelegramBadRequest as e:
-                    if "file is too big" in str(e).lower():
-                        await _edit_status(
-                            status_msg,
-                            "❌ Video hajmi juda katta. Kichikroq video yuboring."
-                        )
-                        continue
-                    raise
+        await _edit_status(status_msg, "📥 Video yuklab olinmoqda...")
+        if source_type == "url":
+            await asyncio.to_thread(_download_url_ytdlp, source_val, in_path)
+        elif pyro_client is not None:
+            await pyro_client.download_media(source_val, file_name=in_path)
+        else:
+            try:
+                await bot.download(source_val, destination=in_path)
+            except TelegramBadRequest as e:
+                if "file is too big" in str(e).lower():
+                    await _edit_status(
+                        status_msg,
+                        "❌ Video hajmi juda katta. Kichikroq video yuboring."
+                    )
+                    return
+                raise
 
-            await _edit_status(status_msg, "🎵 Ovoz va fon tayyorlanmoqda...")
-            bg_path = await asyncio.to_thread(
-                _extract_background_audio, in_path, wav_44k, bg_wav, demucs_out
-            )
-            fon = await asyncio.to_thread(AudioSegment.from_file, bg_path)
-            total_sec = len(fon) / 1000.0
+        await _edit_status(status_msg, "🎵 Ovoz va fon tayyorlanmoqda...")
+        bg_path = await asyncio.to_thread(
+            _extract_background_audio, in_path, wav_44k, bg_wav, demucs_out
+        )
+        fon = await asyncio.to_thread(AudioSegment.from_file, bg_path)
+        total_sec = len(fon) / 1000.0
 
-            await _edit_status(status_msg, "🎙 Nutq aniqlanmoqda...")
-            segments = await asyncio.to_thread(_transcribe_audio_groq, in_path, job_dir, total_sec)
+        await _edit_status(status_msg, "🎙 Nutq aniqlanmoqda...")
+        segments = await asyncio.to_thread(_transcribe_audio_groq, in_path, job_dir, total_sec)
 
-            if segments:
-                matnlar = [s["text"] for s in segments]
-                await _edit_status(status_msg, "🌐 Tarjima qilinmoqda: 0%")
+        if segments:
+            matnlar = [s["text"] for s in segments]
+            await _edit_status(status_msg, "🌐 Tarjima qilinmoqda: 0%")
 
-                async def _tr_progress(pct: int, done_n: int, total_n: int) -> None:
-                    await _edit_status(status_msg, f"🌐 Tarjima qilinmoqda: {pct}% ({done_n}/{total_n})")
+            async def _tr_progress(pct: int, done_n: int, total_n: int) -> None:
+                await _edit_status(status_msg, f"🌐 Tarjima qilinmoqda: {pct}% ({done_n}/{total_n})")
 
-                tarjimalar = await tarjima_hammasini(matnlar, on_progress=_tr_progress)
-            else:
-                await _edit_status(status_msg, "ℹ️ Videoda nutq topilmadi, asl ovoz bilan yuboriladi.")
-                tarjimalar = []
+            tarjimalar = await tarjima_hammasini(matnlar, on_progress=_tr_progress)
+        else:
+            await _edit_status(status_msg, "ℹ️ Videoda nutq topilmadi, asl ovoz bilan yuboriladi.")
+            tarjimalar = []
 
-            qism_min = cfg["qism_min"]
-            qism_s = int(total_sec) + 1 if qism_min <= 0 else qism_min * 60
-            jami_qism = max(1, int(total_sec // qism_s) + (1 if total_sec % qism_s > 0.5 else 0))
+        qism_min = cfg["qism_min"]
+        qism_s = int(total_sec) + 1 if qism_min <= 0 else qism_min * 60
+        jami_qism = max(1, int(total_sec // qism_s) + (1 if total_sec % qism_s > 0.5 else 0))
 
-            for qi in range(jami_qism):
-                await _edit_status(status_msg, f"🎬 Qism {qi+1}/{jami_qism} dublaj qilinmoqda...")
-                bosh = qi * qism_s
-                tug = bosh + qism_s
+        for qi in range(jami_qism):
+            await _edit_status(status_msg, f"🎬 Qism {qi+1}/{jami_qism} dublaj qilinmoqda...")
+            bosh = qi * qism_s
+            tug = bosh + qism_s
 
-                qism_seg = [
-                    (s, uz)
-                    for s, uz in zip(segments, tarjimalar)
-                    if bosh <= s["start"] < tug and uz.strip()
-                ]
+            qism_seg = [
+                (s, uz)
+                for s, uz in zip(segments, tarjimalar)
+                if bosh <= s["start"] < tug and uz.strip()
+            ]
 
-                fon_qism = fon[bosh * 1000 : tug * 1000]
-                dub_clips: list[tuple[int, AudioSegment]] = []
+            fon_qism = fon[bosh * 1000 : tug * 1000]
+            dub_clips: list[tuple[int, AudioSegment]] = []
 
-                for idx, (s, raw_uz) in enumerate(qism_seg):
-                    gender, emo, clean_uz = _split_gender_tag(raw_uz, idx)
-                    if not clean_uz:
-                        continue
-                    if cfg["voice_mode"] == "male":
-                        ovoz = VOICE_MALE
-                    elif cfg["voice_mode"] == "female":
-                        ovoz = VOICE_FEMALE
-                    else:
-                        ovoz = VOICE_MALE if gender == "M" else VOICE_FEMALE
+            for idx, (s, raw_uz) in enumerate(qism_seg):
+                gender, emo, clean_uz = _split_gender_tag(raw_uz, idx)
+                if not clean_uz:
+                    continue
+                if cfg["voice_mode"] == "male":
+                    ovoz = VOICE_MALE
+                elif cfg["voice_mode"] == "female":
+                    ovoz = VOICE_FEMALE
+                else:
+                    ovoz = VOICE_MALE if gender == "M" else VOICE_FEMALE
 
-                    tts_path = os.path.join(job_dir, f"v_{qi}_{idx}.mp3")
-                    ok = await tts_qil(clean_uz, ovoz, tts_path, emo=emo)
-                    if not ok:
-                        continue
+                tts_path = os.path.join(job_dir, f"v_{qi}_{idx}.mp3")
+                ok = await tts_qil(clean_uz, ovoz, tts_path, emo=emo)
+                if not ok:
+                    continue
 
-                    seg = await asyncio.to_thread(AudioSegment.from_file, tts_path)
-                    pos_ms = max(0, int((s["start"] - bosh) * 1000))
+                seg = await asyncio.to_thread(AudioSegment.from_file, tts_path)
+                pos_ms = max(0, int((s["start"] - bosh) * 1000))
 
-                    if idx + 1 < len(qism_seg):
-                        next_pos_ms = max(0, int((qism_seg[idx + 1][0]["start"] - bosh) * 1000))
-                        available_ms = max(400, next_pos_ms - pos_ms - 80)
-                    else:
-                        available_ms = max(400, len(fon_qism) - pos_ms)
+                if idx + 1 < len(qism_seg):
+                    next_pos_ms = max(0, int((qism_seg[idx + 1][0]["start"] - bosh) * 1000))
+                    available_ms = max(400, next_pos_ms - pos_ms - 80)
+                else:
+                    available_ms = max(400, len(fon_qism) - pos_ms)
 
-                    if len(seg) > available_ms and available_ms > 500:
-                        needed_tempo = len(seg) / available_ms
-                        if needed_tempo > 1.05:
-                            fast_path = os.path.join(job_dir, f"v_{qi}_{idx}_fast.mp3")
-                            final_tts = await asyncio.to_thread(_speed_up_audio, tts_path, fast_path, needed_tempo)
-                            seg = await asyncio.to_thread(AudioSegment.from_file, final_tts)
+                if len(seg) > available_ms and available_ms > 500:
+                    needed_tempo = len(seg) / available_ms
+                    if needed_tempo > 1.05:
+                        fast_path = os.path.join(job_dir, f"v_{qi}_{idx}_fast.mp3")
+                        final_tts = await asyncio.to_thread(_speed_up_audio, tts_path, fast_path, needed_tempo)
+                        seg = await asyncio.to_thread(AudioSegment.from_file, final_tts)
 
-                    dub_clips.append((pos_ms, seg))
+                dub_clips.append((pos_ms, seg))
 
-                ovozli = await asyncio.to_thread(_duck_and_mix, fon_qism, dub_clips)
-                ov_path = os.path.join(job_dir, f"ov_{qi}.m4a")
-                out_video = os.path.join(job_dir, f"qism_{qi}.mp4")
-                await asyncio.to_thread(ovozli.export, ov_path, format="mp4")
-                await asyncio.to_thread(_mux_part, in_path, ov_path, out_video, bosh, qism_s)
+            ovozli = await asyncio.to_thread(_duck_and_mix, fon_qism, dub_clips)
+            ov_path = os.path.join(job_dir, f"ov_{qi}.m4a")
+            out_video = os.path.join(job_dir, f"qism_{qi}.mp4")
+            await asyncio.to_thread(ovozli.export, ov_path, format="mp4")
+            await asyncio.to_thread(_mux_part, in_path, ov_path, out_video, bosh, qism_s)
 
-                send_name = f"{Path(file_name).stem}_qism_{qi+1}.mp4"
-                await _send_video_part(msg, out_video, send_name, f"🎬 Qism {qi+1}/{jami_qism} tayyor!")
+            send_name = f"{Path(file_name).stem}_qism_{qi+1}.mp4"
+            await _send_video_part(msg, out_video, send_name, f"🎬 Qism {qi+1}/{jami_qism} tayyor!")
 
-                for p in (out_video, ov_path):
-                    if os.path.exists(p):
-                        os.remove(p)
+            for p in (out_video, ov_path):
+                if os.path.exists(p):
+                    os.remove(p)
 
-            if cfg["srt"] and segments and tarjimalar:
-                srt_path = os.path.join(job_dir, f"{Path(file_name).stem}_uz.srt")
-                if _build_srt(segments, tarjimalar, srt_path):
-                    await msg.answer_document(FSInputFile(srt_path), caption="📝 O'zbekcha subtitr (.srt)")
+        if cfg["srt"] and segments and tarjimalar:
+            srt_path = os.path.join(job_dir, f"{Path(file_name).stem}_uz.srt")
+            if _build_srt(segments, tarjimalar, srt_path):
+                await msg.answer_document(FSInputFile(srt_path), caption="📝 O'zbekcha subtitr (.srt)")
 
-            await _edit_status(status_msg, f"✅ Barcha {jami_qism} ta qism tayyor va yuborildi!")
+        await _edit_status(status_msg, f"✅ Barcha {jami_qism} ta qism tayyor va yuborildi!")
 
-        except Exception:
-            log.exception("Ishchi xatosi:")
-            await _edit_status(status_msg, "❌ Kechirasiz, videoni qayta ishlashda xatolik yuz berdi. Qaytadan urinib ko'ring.")
-        finally:
-            shutil.rmtree(job_dir, ignore_errors=True)
-            _active_jobs = max(0, _active_jobs - 1)
+    except Exception:
+        log.exception("Ishchi xatosi:")
+        await _edit_status(status_msg, "❌ Kechirasiz, videoni qayta ishlashda xatolik yuz berdi. Qaytadan urinib ko'ring.")
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        _active_jobs = max(0, _active_jobs - 1)
 
 
 # ============ SOZLAMALAR MENYUSI ============
