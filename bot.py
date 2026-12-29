@@ -328,13 +328,25 @@ def _parse_json_list(raw: str, expected_len: int) -> list[str] | None:
     return None
 
 
-def _split_gender_tag(text: str, idx: int) -> tuple[str, str]:
-    """[M] yoki [F] tegini ajratadi; bo'lmasa galma-gal tanlaydi."""
-    m = re.match(r"^\[(M|F)\]\s*(.+)$", text.strip(), re.IGNORECASE | re.DOTALL)
+def _split_gender_tag(text: str, idx: int) -> tuple[str, str, str]:
+    """[M:H] yoki [F:Q] kabi jins va his-tuyg'u tegini ajratadi."""
+    m = re.match(r"^\[(M|F)(?::([NHQX]))?\]\s*(.+)$", text.strip(), re.IGNORECASE | re.DOTALL)
     if m:
         g = m.group(1).upper()
-        return g, m.group(2).strip()
-    return ("M" if idx % 2 == 0 else "F"), text.strip()
+        emo = (m.group(2) or "N").upper()
+        return g, emo, m.group(3).strip()
+    m2 = re.match(r"^\[(M|F)\]\s*(.+)$", text.strip(), re.IGNORECASE | re.DOTALL)
+    if m2:
+        return m2.group(1).upper(), "N", m2.group(2).strip()
+    return ("M" if idx % 2 == 0 else "F"), "N", text.strip()
+
+
+_EMOTION_VOICE_PARAMS = {
+    "N": ("+4%", "+0Hz", "+0%"),     # Oddiy
+    "H": ("+14%", "+6Hz", "+10%"),   # Hayajonli / shoshilinch
+    "Q": ("-6%", "-8Hz", "-5%"),     # Qo'rqinchli / tarang
+    "X": ("-8%", "-4Hz", "+0%"),     # Xafa / g'amgin
+}
 
 
 async def _translate_chunk(chunk: list[str]) -> list[str] | None:
@@ -342,15 +354,16 @@ async def _translate_chunk(chunk: list[str]) -> list[str] | None:
         "Sen professional o'zbek kino dublaji tarjimonisan. "
         "Quyidagi JSON ro'yxatidagi har bir replikani 100% tabiiy, jonli, aksentsiz o'zbek tiliga tarjima qil.\n"
         "MUHIM QOIDALAR:\n"
-        "1. Har bir tarjima boshiga gapiruvchi jinsiga qarab [M] (erkak) yoki [F] (ayol) tegini qo'y. "
-        "Masalan: \"[M] Bu yerga kel!\" yoki \"[F] Xo'p, hozir boraman.\"\n"
-        "2. Biron-bir inglizcha, ruscha yoki boshqa chet tili so'zini tarjimasiz qoldirma! "
-        "Hamma so'zlar sof o'zbek tilida bo'lsin.\n"
-        "3. Chet el ismlari va atamalarini o'zbek TTS ovozi AKSENTSIZ, sof o'zbekcha talaffuz qiladigan "
-        "fonetik shaklda yoz (masalan: Michael -> Maykl, John -> Jon, Sarah -> Sara, OK -> Xo'p, Boss -> Boshliq, Police -> Politsiya, New York -> Nyu-York).\n"
-        "4. Kino dialogiga mos qisqa, tushunarli va ravon gaplar tuz (tinish belgilari to'g'ri bo'lsin).\n"
+        "1. Har bir tarjima boshiga gapiruvchi jinsi va ohangini qo'y:\n"
+        "   - Jins: M (erkak) yoki F (ayol)\n"
+        "   - Ohang: N (oddiy), H (hayajonli/shoshilinch/baqirgan), Q (qo'rqinchli/tarang/pichir), X (xafa/g'amgin)\n"
+        "   Misollar: \"[M:H] Tezroq yugur, ortimizdan kelishyapti!\", \"[F:Q] Jim... kimdir bor...\", \"[M:N] Xo'p, ketdik.\"\n"
+        "2. Odamdek jonli chiqishi uchun tinish belgilarini (!, ?, ...) to'g'ri ishlat.\n"
+        "3. Biron-bir inglizcha, ruscha yoki boshqa chet tili so'zini tarjimasiz qoldirma!\n"
+        "4. Chet el ismlari va atamalarini o'zbek TTS ovozi AKSENTSIZ, sof o'zbekcha talaffuz qiladigan "
+        "fonetik shaklda yoz (Michael -> Maykl, John -> Jon, Sarah -> Sara, OK -> Xo'p, Boss -> Boshliq, Police -> Politsiya).\n"
         f"5. Ro'yxatda aynan {len(chunk)} ta element bor. Javob ham aynan {len(chunk)} ta elementdan iborat JSON massiv bo'lsin.\n"
-        "6. FAQAT JSON massiv qaytar, boshqa hech qanday izoh yoki matn yozma:\n"
+        "6. FAQAT JSON massiv qaytar, boshqa hech qanday izoh yozma:\n"
         + json.dumps(chunk, ensure_ascii=False)
     )
     if GEMINI_KEY:
@@ -378,37 +391,55 @@ async def _translate_chunk(chunk: list[str]) -> list[str] | None:
     return None
 
 
-async def tarjima_hammasini(matnlar: list[str], batch_size: int = 35) -> list[str]:
+async def tarjima_hammasini(matnlar: list[str], batch_size: int = 50, on_progress=None) -> list[str]:
     if not matnlar:
         return []
 
+    chunks = [matnlar[i : i + batch_size] for i in range(0, len(matnlar), batch_size)]
+    results: list[list[str] | None] = [None] * len(chunks)
+    done_count = 0
+    total = len(matnlar)
+    sem = asyncio.Semaphore(max(len(GROQ_KEYS), 2))
+    lock = asyncio.Lock()
+
+    async def _worker(idx: int, chunk: list[str]) -> None:
+        nonlocal done_count
+        async with sem:
+            translated = await _translate_chunk(chunk)
+            if translated is None:
+                sub_res: list[str] = []
+                for j in range(0, len(chunk), 10):
+                    sub = chunk[j : j + 10]
+                    sub_tr = await _translate_chunk(sub)
+                    if sub_tr is not None:
+                        sub_res.extend(sub_tr)
+                    else:
+                        log.error("Sub-batch tarjima qilinmadi, %d ta replika o'tkazib yuborildi.", len(sub))
+                        sub_res.extend([""] * len(sub))
+                translated = sub_res
+            results[idx] = translated
+            async with lock:
+                done_count += len(chunk)
+                if on_progress:
+                    pct = min(100, int(done_count * 100 / total))
+                    await on_progress(pct, done_count, total)
+
+    await asyncio.gather(*(_worker(idx, ch) for idx, ch in enumerate(chunks)))
     natija_all: list[str] = []
-    for i in range(0, len(matnlar), batch_size):
-        chunk = matnlar[i : i + batch_size]
-        translated = await _translate_chunk(chunk)
-        if translated is not None:
-            natija_all.extend(translated)
-            continue
-
-        for j in range(0, len(chunk), 10):
-            sub = chunk[j : j + 10]
-            sub_tr = await _translate_chunk(sub)
-            if sub_tr is not None:
-                natija_all.extend(sub_tr)
-            else:
-                log.error("Sub-batch tarjima qilinmadi, %d ta replika o'tkazib yuborildi.", len(sub))
-                natija_all.extend([""] * len(sub))
-
+    for r in results:
+        if r:
+            natija_all.extend(r)
     return natija_all
 
 
-async def tts_qil(matn: str, ovoz: str, out: str, rate: str = "+4%") -> bool:
+async def tts_qil(matn: str, ovoz: str, out: str, emo: str = "N") -> bool:
     matn = (matn or "").strip()
     if not matn or not re.search(r"[A-Za-z0-9\u0400-\u04FF']", matn):
         return False
+    rate, pitch, volume = _EMOTION_VOICE_PARAMS.get(emo, _EMOTION_VOICE_PARAMS["N"])
     for urinish in range(3):
         try:
-            await edge_tts.Communicate(matn, ovoz, rate=rate).save(out)
+            await edge_tts.Communicate(matn, ovoz, rate=rate, pitch=pitch, volume=volume).save(out)
             if os.path.exists(out) and os.path.getsize(out) > 0:
                 return True
         except Exception as e:
@@ -532,7 +563,7 @@ def _build_srt(segments: list[dict], tarjimalar: list[str], out_srt: str) -> boo
     lines = []
     n = 1
     for i, (s, uz) in enumerate(zip(segments, tarjimalar)):
-        _, clean_uz = _split_gender_tag(uz, i)
+        _, _, clean_uz = _split_gender_tag(uz, i)
         if not clean_uz:
             continue
         lines.append(f"{n}\n{_fmt_srt_time(s['start'])} --> {_fmt_srt_time(s['end'])}\n{clean_uz}\n")
@@ -610,8 +641,12 @@ async def ishchi(worker_id: int) -> None:
 
             if segments:
                 matnlar = [s["text"] for s in segments]
-                await _edit_status(status_msg, "🌐 O'zbek tiliga tarjima qilinmoqda...")
-                tarjimalar = await tarjima_hammasini(matnlar)
+                await _edit_status(status_msg, "🌐 Tarjima qilinmoqda: 0%")
+
+                async def _tr_progress(pct: int, done_n: int, total_n: int) -> None:
+                    await _edit_status(status_msg, f"🌐 Tarjima qilinmoqda: {pct}% ({done_n}/{total_n})")
+
+                tarjimalar = await tarjima_hammasini(matnlar, on_progress=_tr_progress)
             else:
                 await _edit_status(status_msg, "ℹ️ Videoda nutq topilmadi, asl ovoz bilan yuboriladi.")
                 tarjimalar = []
@@ -635,7 +670,7 @@ async def ishchi(worker_id: int) -> None:
                 dub_clips: list[tuple[int, AudioSegment]] = []
 
                 for idx, (s, raw_uz) in enumerate(qism_seg):
-                    gender, clean_uz = _split_gender_tag(raw_uz, idx)
+                    gender, emo, clean_uz = _split_gender_tag(raw_uz, idx)
                     if not clean_uz:
                         continue
                     if cfg["voice_mode"] == "male":
@@ -646,7 +681,7 @@ async def ishchi(worker_id: int) -> None:
                         ovoz = VOICE_MALE if gender == "M" else VOICE_FEMALE
 
                     tts_path = os.path.join(job_dir, f"v_{qi}_{idx}.mp3")
-                    ok = await tts_qil(clean_uz, ovoz, tts_path)
+                    ok = await tts_qil(clean_uz, ovoz, tts_path, emo=emo)
                     if not ok:
                         continue
 
@@ -809,7 +844,13 @@ async def main() -> None:
         asyncio.create_task(ishchi(i + 1))
     log.info("Bot polling boshlandi (WORKERS=%d)...", WORKERS)
     try:
-        await dp.start_polling(bot)
+        while True:
+            try:
+                await dp.start_polling(bot)
+                break
+            except Exception as e:
+                log.warning("Polling uzildi (%s), 5 soniyadan keyin qayta ulaniladi...", e)
+                await asyncio.sleep(5)
     finally:
         if pyro_client is not None:
             await pyro_client.stop()
