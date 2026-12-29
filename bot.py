@@ -1,12 +1,14 @@
 """
-KINODUB BOT - qism-qism ishlash rejimi
-1. Film 8 daqiqalik qismlarga bo'linadi
-2. Har bir qism dublaj bo'lishi BILAN darhol yuboriladi
-3. Gemini API - tabiiy, aksentsiz o'zbekcha tarjima
-4. Fon (muzika+shovqin) Demucs bilan saqlanadi, gap paytida asl ovoz chiqmasligi uchun fon avtomatik pasaytiriladi (ducking)
-5. 20 MB limitini chetlab o'tish: Pyrogram MTProto (2 GB gacha) + yt-dlp (link orqali)
+KINODUB BOT - Professional qism-qism o'zbekcha dublaj boti
+1. Film tanlangan daqiqalik qismlarga bo'linadi (standart 8 daqiqa, /settings orqali o'zgartirish mumkin)
+2. Har bir qism dublaj bo'lishi BILAN darhol yuboriladi, jarayon bitta xabarda jonli yangilanadi
+3. Nutqni aniqlash: Groq Whisper (whisper-large-v3) - bir nechta API kalit almashib ishlaydi
+4. Tarjima: Gemini + Groq openai/gpt-oss-120b zaxira — sof o'zbekcha (aksentsiz) va [M]/[F] jins aniqlash bilan
+5. Fon va SFX: Mashina, musiqa va kino shovqinlari saqlanadi; asl nutq pasaytiriladi (-16 dB ducking + markaziy vokal bostirish)
+6. 20 MB limitini chetlab o'tish: Pyrogram MTProto (2 GB gacha) + yt-dlp (link orqali)
 """
 import asyncio
+import importlib.util
 import json
 import logging
 import os
@@ -21,31 +23,34 @@ from pathlib import Path
 import edge_tts
 import imageio_ffmpeg
 import requests
-import whisper
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import FSInputFile, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from dotenv import load_dotenv
+from groq import Groq
 from pydub import AudioSegment
-
-load_dotenv(Path(__file__).resolve().parent / ".env")
-
-# C: disk to'lib qolmasligi uchun D: disk mavjud bo'lsa temp va modellarni D: ga yo'naltirish
-if os.path.exists("D:\\"):
-    for _d in ("D:\\kinodub-tmp", "D:\\kinodub-cache", "D:\\kinodub-cache\\torch", "D:\\kinodub-cache\\hf"):
-        os.makedirs(_d, exist_ok=True)
-    os.environ.setdefault("TEMP", "D:\\kinodub-tmp")
-    os.environ.setdefault("TMP", "D:\\kinodub-tmp")
-    os.environ.setdefault("XDG_CACHE_HOME", "D:\\kinodub-cache")
-    os.environ.setdefault("TORCH_HOME", "D:\\kinodub-cache\\torch")
-    os.environ.setdefault("HF_HOME", "D:\\kinodub-cache\\hf")
-    tempfile.tempdir = "D:\\kinodub-tmp"
 
 try:
     from pyrogram import Client as PyroClient
 except ImportError:
     PyroClient = None
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+# C: disk to'lib qolmasligi uchun D: disk mavjud bo'lsa temp ni D: ga yo'naltirish
+if os.path.exists("D:\\"):
+    for _d in ("D:\\kinodub-tmp", "D:\\kinodub-cache"):
+        os.makedirs(_d, exist_ok=True)
+    os.environ.setdefault("TEMP", "D:\\kinodub-tmp")
+    os.environ.setdefault("TMP", "D:\\kinodub-tmp")
+    tempfile.tempdir = "D:\\kinodub-tmp"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,14 +58,15 @@ logging.basicConfig(
 )
 log = logging.getLogger("kinodub")
 
+
 def _env(key: str, default: str = "") -> str:
     return (os.getenv(key, default) or default).strip().strip('"').strip("'")
 
+
 # ============ SOZLAMALAR ============
-BOT_TOKEN = _env("BOT_TOKEN")
+BOT_TOKEN = _env("BOT_TOKEN") or _env("TOKEN")
 ADMIN_ID = int(_env("ADMIN_ID", "0") or "0")
 
-# 2 GB gacha video yuklash/yuborish uchun (my.telegram.org dan olinadi)
 API_ID = int(_env("API_ID", "0") or "0")
 API_HASH = _env("API_HASH")
 
@@ -68,12 +74,16 @@ GEMINI_KEY = _env("GEMINI_KEY")
 GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-4-hydrogen")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
-QISM_MINUT = int(os.getenv("QISM_MINUT", "8"))
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "medium")
-WORKERS = int(os.getenv("WORKERS", "1"))  # CPU da 1 ta ishchi barqarorroq
+GROQ_KEYS = [k.strip() for k in _env("GROQ_KEYS").split(",") if k.strip()]
+_groq_idx = 0
+
+DEFAULT_QISM_MINUT = int(_env("QISM_MINUT", "8") or "8")
+WORKERS = int(_env("WORKERS", "1") or "1")
 
 VOICE_FEMALE = "uz-UZ-MadinaNeural"
 VOICE_MALE = "uz-UZ-SardorNeural"
+
+HAS_DEMUCS = importlib.util.find_spec("demucs") is not None
 
 # ============ FFMPEG VA MUHIT SOZLAMALARI ============
 FFMPEG_EXE = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
@@ -95,11 +105,10 @@ if os.environ.get("SSL_CERT_FILE") and os.path.exists(os.environ["SSL_CERT_FILE"
     except Exception:
         pass
 
-BOT_TOKEN = _env("BOT_TOKEN") or _env("TOKEN")
 if not BOT_TOKEN:
-    log.error("BOT_TOKEN bo'sh! Mavjud kalitlar: %s", [k for k in os.environ if "TOKEN" in k or "BOT" in k or "API" in k or "GEMINI" in k])
+    log.error("BOT_TOKEN bo'sh!")
 else:
-    log.info("BOT_TOKEN yuklandi (uzunligi=%d, boshi=%s...)", len(BOT_TOKEN), BOT_TOKEN[:6])
+    log.info("BOT_TOKEN yuklandi, GROQ_KEYS=%d ta, DEMUCS=%s", len(GROQ_KEYS), HAS_DEMUCS)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -117,10 +126,6 @@ if PyroClient and API_ID > 0 and API_HASH:
         no_updates=True,
     )
 
-log.info("Whisper modeli yuklanmoqda (%s)...", WHISPER_MODEL)
-model = whisper.load_model(WHISPER_MODEL)
-log.info("Whisper modeli tayyor.")
-
 
 def load_users() -> dict:
     try:
@@ -135,22 +140,123 @@ def save_users(users: dict) -> None:
         json.dump(users, f, ensure_ascii=False, indent=2)
 
 
+def get_user_settings(user_id: int) -> dict:
+    users = load_users()
+    u = users.get(str(user_id), {})
+    return {
+        "qism_min": int(u.get("qism_min", DEFAULT_QISM_MINUT)),
+        "voice_mode": u.get("voice_mode", "auto"),  # auto | male | female
+        "srt": bool(u.get("srt", False)),
+    }
+
+
+def update_user_settings(user_id: int, **kwargs) -> dict:
+    users = load_users()
+    key = str(user_id)
+    if key not in users:
+        users[key] = {"name": "", "date": time.time()}
+    users[key].update(kwargs)
+    save_users(users)
+    return get_user_settings(user_id)
+
+
 def register_user(msg: Message) -> None:
     if not msg.from_user:
         return
     users = load_users()
-    users[str(msg.from_user.id)] = {
-        "name": msg.from_user.full_name,
-        "date": time.time(),
-    }
+    key = str(msg.from_user.id)
+    entry = users.get(key, {})
+    entry["name"] = msg.from_user.full_name
+    entry.setdefault("date", time.time())
+    users[key] = entry
     save_users(users)
 
 
 queue: asyncio.Queue = asyncio.Queue()
 
 
-# ============ GEMINI TARJIMA ============
+# ============ GROQ KALITLARINI ALMASHLAB ISHLATISH ============
+def _next_groq_client() -> tuple[int, Groq]:
+    global _groq_idx
+    if not GROQ_KEYS:
+        raise RuntimeError("GROQ_KEYS sozlanmagan!")
+    idx = _groq_idx % len(GROQ_KEYS)
+    _groq_idx = (idx + 1) % len(GROQ_KEYS)
+    return idx, Groq(api_key=GROQ_KEYS[idx])
+
+
+def _transcribe_chunk_groq(mp3_path: str) -> list[dict]:
+    last_err = None
+    for attempt in range(max(len(GROQ_KEYS) * 2, 2)):
+        idx, client = _next_groq_client()
+        try:
+            with open(mp3_path, "rb") as f:
+                resp = client.audio.transcriptions.create(
+                    file=(Path(mp3_path).name, f.read()),
+                    model="whisper-large-v3",
+                    response_format="verbose_json",
+                    temperature=0.0,
+                )
+            segs = getattr(resp, "segments", None)
+            if segs is None and isinstance(resp, dict):
+                segs = resp.get("segments", [])
+            result = []
+            for s in segs or []:
+                st = s["start"] if isinstance(s, dict) else getattr(s, "start", 0.0)
+                en = s["end"] if isinstance(s, dict) else getattr(s, "end", 0.0)
+                tx = s["text"] if isinstance(s, dict) else getattr(s, "text", "")
+                if str(tx).strip():
+                    result.append({"start": float(st), "end": float(en), "text": str(tx).strip()})
+            return result
+        except Exception as e:
+            last_err = e
+            log.warning("Groq Whisper xato (kalit #%d, urinish %d): %s", idx + 1, attempt + 1, e)
+            time.sleep(1.5)
+    raise RuntimeError(f"Groq Whisper barcha kalitlarda xato berdi: {last_err}")
+
+
+def _transcribe_audio_groq(in_path: str, job_dir: str, total_sec: float) -> list[dict]:
+    chunk_sec = 15 * 60
+    all_segments: list[dict] = []
+    num_chunks = max(1, int(total_sec // chunk_sec) + (1 if total_sec % chunk_sec > 0.5 else 0))
+
+    for ci in range(num_chunks):
+        start_s = ci * chunk_sec
+        mp3_path = os.path.join(job_dir, f"stt_{ci}.mp3")
+        res = _run_cmd([
+            FFMPEG_EXE, "-y",
+            "-ss", str(start_s), "-t", str(chunk_sec),
+            "-i", in_path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
+            mp3_path,
+        ])
+        if res.returncode != 0 or not os.path.exists(mp3_path):
+            raise RuntimeError(f"STT MP3 kesish xato: {res.stderr[-300:]}")
+        segs = _transcribe_chunk_groq(mp3_path)
+        for s in segs:
+            all_segments.append({
+                "start": s["start"] + start_s,
+                "end": s["end"] + start_s,
+                "text": s["text"],
+            })
+        try:
+            os.remove(mp3_path)
+        except OSError:
+            pass
+    return all_segments
+
+
+# ============ GEMINI + GROQ TARJIMA (AKSENTSIZ + JINS ANIQLASH) ============
 def _extract_interaction_text(data: dict) -> str:
+    if isinstance(data.get("steps"), list):
+        parts = [
+            c["text"]
+            for step in data["steps"]
+            if step.get("type") == "model_output"
+            for c in step.get("content") or []
+            if c.get("text")
+        ]
+        if parts:
+            return "".join(parts)
     if isinstance(data.get("outputs"), list):
         parts = []
         for out in data["outputs"]:
@@ -172,6 +278,8 @@ def _extract_interaction_text(data: dict) -> str:
 
 
 def _call_gemini_sync(prompt: str) -> str:
+    if not GEMINI_KEY:
+        raise RuntimeError("GEMINI_KEY bo'sh")
     r = requests.post(
         GEMINI_URL,
         headers={
@@ -182,47 +290,95 @@ def _call_gemini_sync(prompt: str) -> str:
             "model": GEMINI_MODEL,
             "input": prompt,
         },
-        timeout=90,
+        timeout=60,
     )
     r.raise_for_status()
     return _extract_interaction_text(r.json())
 
 
-async def _translate_chunk(chunk: list[str]) -> list[str] | None:
-    prompt = (
-        "Sen professional o'zbek kino dublaji tarjimonisan. "
-        "Quyidagi JSON ro'yxatidagi har bir replikani 100% tabiiy, jonli o'zbek tiliga tarjima qil.\n"
-        "MUHIM QOIDALAR:\n"
-        "1. Biron-bir inglizcha, ruscha yoki boshqa chet tili so'zini tarjimasiz qoldirma! "
-        "Hamma so'zlar o'zbek tilida bo'lsin.\n"
-        "2. Chet el ismlari va atamalarini o'zbek TTS ovozi aksentsiz, sof o'zbekcha talaffuz qiladigan "
-        "shaklda yoz (masalan: Michael -> Maykl, John -> Jon, OK -> Xo'p, Boss -> Boshliq, Police -> Politsiya).\n"
-        "3. Kino dialogiga mos qisqa, tushunarli va ravon gaplar tuz (tinish belgilari to'g'ri bo'lsin).\n"
-        f"4. Ro'yxatda aynan {len(chunk)} ta element bor. Javob ham aynan {len(chunk)} ta elementdan iborat JSON massiv bo'lsin.\n"
-        "5. FAQAT JSON massiv qaytar, boshqa hech qanday izoh yoki matn yozma:\n"
-        + json.dumps(chunk, ensure_ascii=False)
-    )
-    for urinish in range(3):
+def _call_groq_llm_sync(prompt: str) -> str:
+    last_err = None
+    for attempt in range(max(len(GROQ_KEYS) * 2, 2)):
+        idx, client = _next_groq_client()
         try:
-            raw = await asyncio.to_thread(_call_gemini_sync, prompt)
-            cleaned = raw.strip()
-            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, list) and len(parsed) == len(chunk):
-                return [str(x).strip() for x in parsed]
-            log.warning(
-                "Gemini javob uzunligi mos kelmadi (%s != %s)",
-                len(parsed) if isinstance(parsed, list) else type(parsed),
-                len(chunk),
+            resp = client.chat.completions.create(
+                model="openai/gpt-oss-120b",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_completion_tokens=4096,
             )
+            return resp.choices[0].message.content or ""
         except Exception as e:
-            log.warning("Gemini xato (urinish %d/3): %s", urinish + 1, e)
-            await asyncio.sleep(2 * (urinish + 1))
+            last_err = e
+            log.warning("Groq LLM xato (kalit #%d, urinish %d): %s", idx + 1, attempt + 1, e)
+            time.sleep(1.5)
+    raise RuntimeError(f"Groq LLM xato: {last_err}")
+
+
+def _parse_json_list(raw: str, expected_len: int) -> list[str] | None:
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    m = re.search(r"\[.*\]", cleaned, re.DOTALL)
+    if m:
+        cleaned = m.group(0)
+    parsed = json.loads(cleaned)
+    if isinstance(parsed, list) and len(parsed) == expected_len:
+        return [str(x).strip() for x in parsed]
     return None
 
 
-async def tarjima_hammasini(matnlar: list[str], batch_size: int = 40) -> list[str]:
+def _split_gender_tag(text: str, idx: int) -> tuple[str, str]:
+    """[M] yoki [F] tegini ajratadi; bo'lmasa galma-gal tanlaydi."""
+    m = re.match(r"^\[(M|F)\]\s*(.+)$", text.strip(), re.IGNORECASE | re.DOTALL)
+    if m:
+        g = m.group(1).upper()
+        return g, m.group(2).strip()
+    return ("M" if idx % 2 == 0 else "F"), text.strip()
+
+
+async def _translate_chunk(chunk: list[str]) -> list[str] | None:
+    prompt = (
+        "Sen professional o'zbek kino dublaji tarjimonisan. "
+        "Quyidagi JSON ro'yxatidagi har bir replikani 100% tabiiy, jonli, aksentsiz o'zbek tiliga tarjima qil.\n"
+        "MUHIM QOIDALAR:\n"
+        "1. Har bir tarjima boshiga gapiruvchi jinsiga qarab [M] (erkak) yoki [F] (ayol) tegini qo'y. "
+        "Masalan: \"[M] Bu yerga kel!\" yoki \"[F] Xo'p, hozir boraman.\"\n"
+        "2. Biron-bir inglizcha, ruscha yoki boshqa chet tili so'zini tarjimasiz qoldirma! "
+        "Hamma so'zlar sof o'zbek tilida bo'lsin.\n"
+        "3. Chet el ismlari va atamalarini o'zbek TTS ovozi AKSENTSIZ, sof o'zbekcha talaffuz qiladigan "
+        "fonetik shaklda yoz (masalan: Michael -> Maykl, John -> Jon, Sarah -> Sara, OK -> Xo'p, Boss -> Boshliq, Police -> Politsiya, New York -> Nyu-York).\n"
+        "4. Kino dialogiga mos qisqa, tushunarli va ravon gaplar tuz (tinish belgilari to'g'ri bo'lsin).\n"
+        f"5. Ro'yxatda aynan {len(chunk)} ta element bor. Javob ham aynan {len(chunk)} ta elementdan iborat JSON massiv bo'lsin.\n"
+        "6. FAQAT JSON massiv qaytar, boshqa hech qanday izoh yoki matn yozma:\n"
+        + json.dumps(chunk, ensure_ascii=False)
+    )
+    if GEMINI_KEY:
+        for urinish in range(2):
+            try:
+                raw = await asyncio.to_thread(_call_gemini_sync, prompt)
+                parsed = _parse_json_list(raw, len(chunk))
+                if parsed is not None:
+                    return parsed
+            except Exception as e:
+                log.warning("Gemini xato (urinish %d/2): %s", urinish + 1, e)
+                await asyncio.sleep(1.5)
+
+    if GROQ_KEYS:
+        for urinish in range(2):
+            try:
+                raw = await asyncio.to_thread(_call_groq_llm_sync, prompt)
+                parsed = _parse_json_list(raw, len(chunk))
+                if parsed is not None:
+                    return parsed
+            except Exception as e:
+                log.warning("Groq tarjima xato (urinish %d/2): %s", urinish + 1, e)
+                await asyncio.sleep(1.5)
+
+    return None
+
+
+async def tarjima_hammasini(matnlar: list[str], batch_size: int = 35) -> list[str]:
     if not matnlar:
         return []
 
@@ -270,7 +426,7 @@ def _download_url_ytdlp(url: str, out_path: str) -> str:
     res = _run_cmd([
         sys.executable, "-m", "yt_dlp",
         "--ffmpeg-location", FFMPEG_EXE,
-        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/b",
         "--merge-output-format", "mp4",
         "-o", out_path,
         url,
@@ -280,25 +436,35 @@ def _download_url_ytdlp(url: str, out_path: str) -> str:
     return out_path
 
 
-def _extract_audio_and_separate(in_path: str, wav_16k: str, wav_44k: str, demucs_out: str) -> str:
-    res1 = _run_cmd([FFMPEG_EXE, "-y", "-i", in_path, "-vn", "-ac", "1", "-ar", "16000", wav_16k])
-    if res1.returncode != 0:
-        raise RuntimeError(f"FFmpeg 16k audio xato: {res1.stderr[-400:]}")
+def _extract_background_audio(in_path: str, wav_44k: str, bg_wav: str, demucs_out: str) -> str:
+    """
+    Mashina, portlash, musiqa va kino shovqinlarini saqlab qolgan holda
+    asl nutqni bostiradi (Demucs yoki FFmpeg markaziy kanal + nutq diapazoni pasaytirish).
+    """
+    res = _run_cmd([FFMPEG_EXE, "-y", "-i", in_path, "-vn", "-ac", "2", "-ar", "44100", wav_44k])
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg audio ajratish xato: {res.stderr[-400:]}")
 
-    res2 = _run_cmd([FFMPEG_EXE, "-y", "-i", in_path, "-vn", "-ac", "2", "-ar", "44100", wav_44k])
-    if res2.returncode != 0:
-        raise RuntimeError(f"FFmpeg 44k audio xato: {res2.stderr[-400:]}")
+    if HAS_DEMUCS:
+        res_d = _run_cmd([
+            sys.executable, "-m", "demucs.separate",
+            "--two-stems=vocals", "-n", "htdemucs",
+            wav_44k, "-o", demucs_out,
+        ])
+        no_vocals = Path(demucs_out) / "htdemucs" / Path(wav_44k).stem / "no_vocals.wav"
+        if res_d.returncode == 0 and no_vocals.exists():
+            return str(no_vocals)
+        log.warning("Demucs ishlamadi, FFmpeg filtriga o'tilmoqda.")
 
-    res3 = _run_cmd([
-        sys.executable, "-m", "demucs.separate",
-        "--two-stems=vocals", "-n", "htdemucs",
-        wav_44k, "-o", demucs_out,
+    # Markaziy vokalni pasaytirish (mlev=0.18) + stereo effektlar/mashina/musiqani (slev=1.15) saqlash
+    res_bg = _run_cmd([
+        FFMPEG_EXE, "-y", "-i", wav_44k,
+        "-af", "stereotools=mlev=0.18:slev=1.15",
+        bg_wav,
     ])
-    stem_name = Path(wav_44k).stem
-    no_vocals = Path(demucs_out) / "htdemucs" / stem_name / "no_vocals.wav"
-    if res3.returncode != 0 or not no_vocals.exists():
-        raise RuntimeError(f"Demucs xato: {res3.stderr[-400:]}")
-    return str(no_vocals)
+    if res_bg.returncode == 0 and os.path.exists(bg_wav):
+        return bg_wav
+    return wav_44k
 
 
 def _speed_up_audio(in_audio: str, out_audio: str, tempo: float) -> str:
@@ -314,6 +480,10 @@ def _speed_up_audio(in_audio: str, out_audio: str, tempo: float) -> str:
 
 
 def _duck_and_mix(fon_qism: AudioSegment, dub_clips: list[tuple[int, AudioSegment]]) -> AudioSegment:
+    """
+    Replikalar yangrayotgan aniq vaqtda fonni -16 dB ga silliq tushiradi (shunda asl ovoz
+    aralashmaydi, lekin mashina/shovqinlar yo'qolib ketmaydi; gap yo'q joyda esa to'liq chiqadi).
+    """
     if not dub_clips:
         return fon_qism
 
@@ -324,13 +494,13 @@ def _duck_and_mix(fon_qism: AudioSegment, dub_clips: list[tuple[int, AudioSegmen
         if pos_ms >= end_ms:
             continue
         before = result_bg[:pos_ms]
-        middle = (result_bg[pos_ms:end_ms] - 9).fade_in(50).fade_out(50)
+        middle = (result_bg[pos_ms:end_ms] - 16).fade_in(90).fade_out(90)
         after = result_bg[end_ms:]
         result_bg = before + middle + after
 
     ovozli = result_bg
     for pos_ms, seg in dub_clips:
-        ovozli = ovozli.overlay(seg + 2, position=pos_ms)
+        ovozli = ovozli.overlay(seg + 3, position=pos_ms)
     return ovozli
 
 
@@ -347,6 +517,38 @@ def _mux_part(in_path: str, audio_path: str, out_video: str, bosh: int, qism_s: 
     ])
     if res.returncode != 0 or not os.path.exists(out_video):
         raise RuntimeError(f"FFmpeg video kesish xato: {res.stderr[-400:]}")
+
+
+def _fmt_srt_time(sec: float) -> str:
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    ms = int((sec - int(sec)) * 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _build_srt(segments: list[dict], tarjimalar: list[str], out_srt: str) -> bool:
+    lines = []
+    n = 1
+    for i, (s, uz) in enumerate(zip(segments, tarjimalar)):
+        _, clean_uz = _split_gender_tag(uz, i)
+        if not clean_uz:
+            continue
+        lines.append(f"{n}\n{_fmt_srt_time(s['start'])} --> {_fmt_srt_time(s['end'])}\n{clean_uz}\n")
+        n += 1
+    if not lines:
+        return False
+    with open(out_srt, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return True
+
+
+async def _edit_status(status_msg: Message, text: str) -> None:
+    try:
+        await status_msg.edit_text(text)
+    except Exception:
+        pass
 
 
 async def _send_video_part(msg: Message, out_video: str, send_name: str, caption: str) -> None:
@@ -371,13 +573,15 @@ async def ishchi(worker_id: int) -> None:
     while True:
         msg, source_type, source_val, file_name = await queue.get()
         job_dir = tempfile.mkdtemp(prefix=f"kinodub_w{worker_id}_")
+        status_msg = await msg.answer("⏳ Navbatdan olindi, tayyorlanmoqda...")
         try:
+            cfg = get_user_settings(msg.from_user.id) if msg.from_user else {"qism_min": DEFAULT_QISM_MINUT, "voice_mode": "auto", "srt": False}
             in_path = os.path.join(job_dir, "in.mp4")
-            wav_16k = os.path.join(job_dir, "audio_16k.wav")
             wav_44k = os.path.join(job_dir, "audio_44k.wav")
+            bg_wav = os.path.join(job_dir, "bg_44k.wav")
             demucs_out = os.path.join(job_dir, "demucs_out")
 
-            await msg.answer("⏳ Film yuklab olinmoqda...")
+            await _edit_status(status_msg, "📥 Video yuklab olinmoqda...")
             if source_type == "url":
                 await asyncio.to_thread(_download_url_ytdlp, source_val, in_path)
             elif pyro_client is not None:
@@ -387,37 +591,37 @@ async def ishchi(worker_id: int) -> None:
                     await bot.download(source_val, destination=in_path)
                 except TelegramBadRequest as e:
                     if "file is too big" in str(e).lower():
-                        await msg.answer(
-                            "❌ Oddiy Bot API 20 MB dan katta faylni yuklay olmaydi.\n"
-                            "2 GB gacha yuklash uchun `API_ID` va `API_HASH` ni sozlang "
-                            "yoki videoning linkini (YouTube/Drive/MP4 URL) yuboring!"
+                        await _edit_status(
+                            status_msg,
+                            "❌ Video hajmi juda katta. Kichikroq video yuboring."
                         )
                         continue
                     raise
 
-            await msg.answer("🎵 Audio ajratilmoqda va fon (muzika/shovqin) saqlanmoqda...")
-            no_vocals_path = await asyncio.to_thread(
-                _extract_audio_and_separate, in_path, wav_16k, wav_44k, demucs_out
+            await _edit_status(status_msg, "🎵 Ovoz va fon tayyorlanmoqda...")
+            bg_path = await asyncio.to_thread(
+                _extract_background_audio, in_path, wav_44k, bg_wav, demucs_out
             )
-            fon = await asyncio.to_thread(AudioSegment.from_file, no_vocals_path)
+            fon = await asyncio.to_thread(AudioSegment.from_file, bg_path)
+            total_sec = len(fon) / 1000.0
 
-            await msg.answer("🎙 Nutq matnga aylantirilmoqda (Whisper)...")
-            r = await asyncio.to_thread(model.transcribe, wav_16k)
-            segments = r.get("segments") or []
+            await _edit_status(status_msg, "🎙 Nutq aniqlanmoqda...")
+            segments = await asyncio.to_thread(_transcribe_audio_groq, in_path, job_dir, total_sec)
 
             if segments:
-                matnlar = [s["text"].strip() for s in segments]
-                await msg.answer(f"🌐 {len(matnlar)} ta replika Gemini orqali tarjima qilinmoqda...")
+                matnlar = [s["text"] for s in segments]
+                await _edit_status(status_msg, "🌐 O'zbek tiliga tarjima qilinmoqda...")
                 tarjimalar = await tarjima_hammasini(matnlar)
             else:
-                await msg.answer("ℹ️ Videoda nutq topilmadi, asl fon saqlangan holda yuboriladi.")
+                await _edit_status(status_msg, "ℹ️ Videoda nutq topilmadi, asl ovoz bilan yuboriladi.")
                 tarjimalar = []
 
-            qism_s = QISM_MINUT * 60
-            total_sec = len(fon) / 1000.0
+            qism_min = cfg["qism_min"]
+            qism_s = int(total_sec) + 1 if qism_min <= 0 else qism_min * 60
             jami_qism = max(1, int(total_sec // qism_s) + (1 if total_sec % qism_s > 0.5 else 0))
 
             for qi in range(jami_qism):
+                await _edit_status(status_msg, f"🎬 Qism {qi+1}/{jami_qism} dublaj qilinmoqda...")
                 bosh = qi * qism_s
                 tug = bosh + qism_s
 
@@ -430,10 +634,19 @@ async def ishchi(worker_id: int) -> None:
                 fon_qism = fon[bosh * 1000 : tug * 1000]
                 dub_clips: list[tuple[int, AudioSegment]] = []
 
-                for idx, (s, uz) in enumerate(qism_seg):
-                    ovoz = VOICE_FEMALE if idx % 2 == 0 else VOICE_MALE
+                for idx, (s, raw_uz) in enumerate(qism_seg):
+                    gender, clean_uz = _split_gender_tag(raw_uz, idx)
+                    if not clean_uz:
+                        continue
+                    if cfg["voice_mode"] == "male":
+                        ovoz = VOICE_MALE
+                    elif cfg["voice_mode"] == "female":
+                        ovoz = VOICE_FEMALE
+                    else:
+                        ovoz = VOICE_MALE if gender == "M" else VOICE_FEMALE
+
                     tts_path = os.path.join(job_dir, f"v_{qi}_{idx}.mp3")
-                    ok = await tts_qil(uz, ovoz, tts_path)
+                    ok = await tts_qil(clean_uz, ovoz, tts_path)
                     if not ok:
                         continue
 
@@ -468,25 +681,87 @@ async def ishchi(worker_id: int) -> None:
                     if os.path.exists(p):
                         os.remove(p)
 
-        except Exception as e:
+            if cfg["srt"] and segments and tarjimalar:
+                srt_path = os.path.join(job_dir, f"{Path(file_name).stem}_uz.srt")
+                if _build_srt(segments, tarjimalar, srt_path):
+                    await msg.answer_document(FSInputFile(srt_path), caption="📝 O'zbekcha subtitr (.srt)")
+
+            await _edit_status(status_msg, f"✅ Barcha {jami_qism} ta qism tayyor va yuborildi!")
+
+        except Exception:
             log.exception("Ishchi xatosi:")
-            await msg.answer(f"❌ Xato yuz berdi: {e}")
+            await _edit_status(status_msg, "❌ Kechirasiz, videoni qayta ishlashda xatolik yuz berdi. Qaytadan urinib ko'ring.")
         finally:
             shutil.rmtree(job_dir, ignore_errors=True)
             queue.task_done()
+
+
+# ============ SOZLAMALAR MENYUSI ============
+def _settings_kb(cfg: dict) -> InlineKeyboardMarkup:
+    q = cfg["qism_min"]
+    v = cfg["voice_mode"]
+    s = cfg["srt"]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=("✅ 3 daq" if q == 3 else "3 daq"), callback_data="set_q:3"),
+            InlineKeyboardButton(text=("✅ 5 daq" if q == 5 else "5 daq"), callback_data="set_q:5"),
+            InlineKeyboardButton(text=("✅ 8 daq" if q == 8 else "8 daq"), callback_data="set_q:8"),
+            InlineKeyboardButton(text=("✅ To'liq" if q == 0 else "To'liq"), callback_data="set_q:0"),
+        ],
+        [
+            InlineKeyboardButton(text=("✅ AI (Erkak+Ayol)" if v == "auto" else "AI (Erkak+Ayol)"), callback_data="set_v:auto"),
+            InlineKeyboardButton(text=("✅ Erkak" if v == "male" else "Erkak"), callback_data="set_v:male"),
+            InlineKeyboardButton(text=("✅ Ayol" if v == "female" else "Ayol"), callback_data="set_v:female"),
+        ],
+        [
+            InlineKeyboardButton(text=f"📝 Subtitr (.srt): {'Yoqilgan ✅' if s else 'O`chiq ❌'}", callback_data="toggle_srt"),
+        ],
+    ])
 
 
 # ============ HANDLERLAR ============
 @dp.message(Command("start"))
 async def start(msg: Message) -> None:
     register_user(msg)
-    limit_info = "2 GB gacha video" if pyro_client else "video (20 MB gacha) yoki cheksiz hajmli video link"
     await msg.answer(
         "🎬 KINODUB BOT\n\n"
-        f"Menga {limit_info} yuboring — men uni qism-qism o'zbek tiliga dublaj qilib, "
-        "har bir qism tayyor bo'lishi bilanoq yuboraman.\n\n"
-        f"⏱ Har {QISM_MINUT} daqiqalik qism navbat bilan tayyorlanadi."
+        "Film yoki video yuboring — men uni qism-qism o'zbek tiliga dublaj qilib, "
+        "kino musiqasi va shovqinlarini saqlagan holda yuboraman.\n\n"
+        "⚙️ Sozlamalar: /settings"
     )
+
+
+@dp.message(Command("settings"))
+async def settings_cmd(msg: Message) -> None:
+    if not msg.from_user:
+        return
+    register_user(msg)
+    cfg = get_user_settings(msg.from_user.id)
+    await msg.answer("⚙️ Dublaj sozlamalari:", reply_markup=_settings_kb(cfg))
+
+
+@dp.callback_query(F.data.startswith("set_q:"))
+async def cb_qism(cb: CallbackQuery) -> None:
+    val = int(cb.data.split(":")[1])
+    cfg = update_user_settings(cb.from_user.id, qism_min=val)
+    await cb.message.edit_reply_markup(reply_markup=_settings_kb(cfg))
+    await cb.answer("Saqlandi ✅")
+
+
+@dp.callback_query(F.data.startswith("set_v:"))
+async def cb_voice(cb: CallbackQuery) -> None:
+    val = cb.data.split(":")[1]
+    cfg = update_user_settings(cb.from_user.id, voice_mode=val)
+    await cb.message.edit_reply_markup(reply_markup=_settings_kb(cfg))
+    await cb.answer("Saqlandi ✅")
+
+
+@dp.callback_query(F.data == "toggle_srt")
+async def cb_srt(cb: CallbackQuery) -> None:
+    cur = get_user_settings(cb.from_user.id)["srt"]
+    cfg = update_user_settings(cb.from_user.id, srt=not cur)
+    await cb.message.edit_reply_markup(reply_markup=_settings_kb(cfg))
+    await cb.answer("Saqlandi ✅")
 
 
 @dp.message(F.video)

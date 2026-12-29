@@ -1,12 +1,11 @@
 aiogram>=3.13.0
 edge-tts>=7.0.0
 imageio-ffmpeg>=0.5.1
-openai-whisper
-demucs
 pydub
 audioop-lts; python_version >= "3.13"
 pyrogram
 yt-dlp
 python-dotenv
+groq
 requests
 aiohttp
