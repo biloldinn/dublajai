@@ -70,7 +70,8 @@ ADMIN_ID = int(_env("ADMIN_ID", "0") or "0")
 API_ID = int(_env("API_ID", "0") or "0")
 API_HASH = _env("API_HASH")
 
-GEMINI_KEY = _env("GEMINI_KEY")
+GEMINI_KEYS = [k.strip() for k in (_env("GEMINI_KEYS") or _env("GEMINI_KEY")).split(",") if k.strip()]
+_gemini_idx = 0
 GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-4-hydrogen")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
@@ -78,7 +79,6 @@ GROQ_KEYS = [k.strip() for k in _env("GROQ_KEYS").split(",") if k.strip()]
 _groq_idx = 0
 
 DEFAULT_QISM_MINUT = int(_env("QISM_MINUT", "8") or "8")
-WORKERS = int(_env("WORKERS", "1") or "1")
 
 VOICE_FEMALE = "uz-UZ-MadinaNeural"
 VOICE_MALE = "uz-UZ-SardorNeural"
@@ -167,7 +167,12 @@ def register_user(msg: Message) -> None:
     save_users(users)
 
 
-queue: asyncio.Queue = asyncio.Queue()
+_active_jobs = 0
+
+
+def _start_job(msg: Message, source_type: str, source_val: str, file_name: str) -> None:
+    """Har bir mijozning videosini navbatsiz, darhol alohida parallel vazifa qilib ishga tushiradi."""
+    asyncio.create_task(process_job(msg, source_type, source_val, file_name))
 
 
 # ============ GROQ KALITLARINI ALMASHLAB ISHLATISH ============
@@ -273,22 +278,32 @@ def _extract_interaction_text(data: dict) -> str:
 
 
 def _call_gemini_sync(prompt: str) -> str:
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_KEY bo'sh")
-    r = requests.post(
-        GEMINI_URL,
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": GEMINI_KEY,
-        },
-        json={
-            "model": GEMINI_MODEL,
-            "input": prompt,
-        },
-        timeout=60,
-    )
-    r.raise_for_status()
-    return _extract_interaction_text(r.json())
+    global _gemini_idx
+    if not GEMINI_KEYS:
+        raise RuntimeError("GEMINI_KEYS bo'sh")
+    last_err = None
+    for attempt in range(len(GEMINI_KEYS)):
+        idx = _gemini_idx % len(GEMINI_KEYS)
+        _gemini_idx = (idx + 1) % len(GEMINI_KEYS)
+        try:
+            r = requests.post(
+                GEMINI_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": GEMINI_KEYS[idx],
+                },
+                json={
+                    "model": GEMINI_MODEL,
+                    "input": prompt,
+                },
+                timeout=60,
+            )
+            r.raise_for_status()
+            return _extract_interaction_text(r.json())
+        except Exception as e:
+            last_err = e
+            log.warning("Gemini xato (kalit #%d): %s", idx + 1, e)
+    raise RuntimeError(f"Gemini barcha kalitlarda xato berdi: {last_err}")
 
 
 def _call_groq_llm_sync(prompt: str) -> str:
@@ -372,7 +387,7 @@ async def _translate_chunk(chunk: list[str]) -> list[str] | None:
                 log.warning("Groq tarjima xato (urinish %d/2): %s", urinish + 1, e)
                 await asyncio.sleep(1.0)
 
-    if GEMINI_KEY:
+    if GEMINI_KEYS:
         for urinish in range(2):
             try:
                 raw = await asyncio.to_thread(_call_gemini_sync, prompt)
@@ -380,7 +395,7 @@ async def _translate_chunk(chunk: list[str]) -> list[str] | None:
                 if parsed is not None:
                     return parsed
             except Exception as e:
-                log.warning("Gemini xato (urinish %d/2): %s", urinish + 1, e)
+                log.warning("Gemini zaxira xato (urinish %d/2): %s", urinish + 1, e)
                 await asyncio.sleep(1.0)
 
     return None
@@ -597,13 +612,13 @@ async def _send_video_part(msg: Message, out_video: str, send_name: str, caption
         )
 
 
-# ============ ASOSIY ISHCHI ============
-async def ishchi(worker_id: int) -> None:
-    while True:
-        msg, source_type, source_val, file_name = await queue.get()
-        job_dir = tempfile.mkdtemp(prefix=f"kinodub_w{worker_id}_")
-        status_msg = await msg.answer("⏳ Navbatdan olindi, tayyorlanmoqda...")
-        try:
+# ============ ASOSIY ISHCHI (HAR BIR MIJOZ UCHUN ALOHIDA PARALLEL) ============
+async def process_job(msg: Message, source_type: str, source_val: str, file_name: str) -> None:
+    global _active_jobs
+    _active_jobs += 1
+    job_dir = tempfile.mkdtemp(prefix="kinodub_")
+    status_msg = await msg.answer("⏳ Video qabul qilindi, tayyorlanmoqda...")
+    try:
             cfg = get_user_settings(msg.from_user.id) if msg.from_user else {"qism_min": DEFAULT_QISM_MINUT, "voice_mode": "auto", "srt": False}
             in_path = os.path.join(job_dir, "in.mp4")
             wav_44k = os.path.join(job_dir, "audio_44k.wav")
@@ -726,7 +741,7 @@ async def ishchi(worker_id: int) -> None:
             await _edit_status(status_msg, "❌ Kechirasiz, videoni qayta ishlashda xatolik yuz berdi. Qaytadan urinib ko'ring.")
         finally:
             shutil.rmtree(job_dir, ignore_errors=True)
-            queue.task_done()
+            _active_jobs = max(0, _active_jobs - 1)
 
 
 # ============ SOZLAMALAR MENYUSI ============
@@ -801,8 +816,7 @@ async def cb_srt(cb: CallbackQuery) -> None:
 async def qabul_video(msg: Message) -> None:
     register_user(msg)
     file_name = msg.video.file_name or "kino.mp4"
-    await queue.put((msg, "tg", msg.video.file_id, file_name))
-    await msg.answer(f"🎬 Navbatga qo'yildi. Sizdan oldin: {max(queue.qsize() - 1, 0)} ta")
+    _start_job(msg, "tg", msg.video.file_id, file_name)
 
 
 @dp.message(F.document)
@@ -811,8 +825,7 @@ async def qabul_doc(msg: Message) -> None:
         return
     register_user(msg)
     file_name = msg.document.file_name or "kino.mp4"
-    await queue.put((msg, "tg", msg.document.file_id, file_name))
-    await msg.answer(f"🎬 Navbatga qo'yildi. Sizdan oldin: {max(queue.qsize() - 1, 0)} ta")
+    _start_job(msg, "tg", msg.document.file_id, file_name)
 
 
 @dp.message(F.text.regexp(r"https?://\S+"))
@@ -822,15 +835,14 @@ async def qabul_link(msg: Message) -> None:
         return
     register_user(msg)
     url = match.group(0)
-    await queue.put((msg, "url", url, "kino.mp4"))
-    await msg.answer(f"🔗 Link navbatga qo'yildi. Sizdan oldin: {max(queue.qsize() - 1, 0)} ta")
+    _start_job(msg, "url", url, "kino.mp4")
 
 
 @dp.message(Command("stats"))
 async def stats(msg: Message) -> None:
     if not msg.from_user or msg.from_user.id != ADMIN_ID:
         return
-    await msg.answer(f"📊 Foydalanuvchilar: {len(load_users())} ta\n📦 Navbatda: {queue.qsize()} ta")
+    await msg.answer(f"📊 Foydalanuvchilar: {len(load_users())} ta\n⚙️ Hozir ishlayotganlar: {_active_jobs} ta")
 
 
 # ============ ISHGA TUSHIRISH ============
@@ -838,9 +850,7 @@ async def main() -> None:
     if pyro_client is not None:
         await pyro_client.start()
         log.info("Pyrogram MTProto ulandi (2 GB gacha fayl qo'llab-quvvatlanadi).")
-    for i in range(WORKERS):
-        asyncio.create_task(ishchi(i + 1))
-    log.info("Bot polling boshlandi (WORKERS=%d)...", WORKERS)
+    log.info("Bot polling boshlandi (parallel rejim)...")
     try:
         while True:
             try:
